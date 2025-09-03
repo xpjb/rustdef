@@ -1,13 +1,12 @@
 //! src/main.rs
 //!
-//! This file contains the core logic for the `rust-header-gen` command-line tool.
+//! This file contains the core logic for the `rustdef` command-line tool.
 //! It uses `clap` for argument parsing and `tree-sitter` for Rust code analysis.
-//! The main goal is to traverse a Rust crate's source directory, parse each file,
-//! and extract a summary of the public API surface. This summary replaces function
-//! bodies with semicolons and omits private fields from structs, enums, and unions,
-//! making it a compact, token-efficient representation for LLMs.
+//! The tool processes each .rs file independently, extracting public API summaries
+//! with clear file headers. Function bodies are replaced with semicolons and private
+//! fields are omitted, creating a compact representation suitable for LLM context.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use clap::Parser as ClapParser;
 use std::fs;
 use std::io::{stdout, Write};
@@ -15,14 +14,6 @@ use std::path::{Path, PathBuf};
 use tree_sitter::{Language, Node, Parser, Query, QueryCursor, StreamingIterator};
 
 
-pub struct test {
-    pub a: i32,
-    b: f32,
-}
-pub const A: i32 = 69;
-pub fn le_a() -> i32 {
-    69
-}
 
 
 // Expose the C functions from the compiled tree-sitter-rust library.
@@ -31,12 +22,12 @@ extern "C" {
     fn tree_sitter_rust() -> Language;
 }
 
-/// A command-line tool to generate a header-like definition file from a Rust crate,
-/// summarizing its public API for LLM context.
+/// A command-line tool to generate header-like definition files from Rust source files,
+/// processing each .rs file independently and summarizing public APIs for LLM context.
 #[derive(ClapParser, Debug)]
 #[command(author, version, about, long_about = None)]
 struct Cli {
-    /// The path to the crate's source directory (e.g., ./my-project/src)
+    /// The path to the source directory containing .rs files to process
     #[arg(value_name = "SOURCE_DIR")]
     source_dir: PathBuf,
 
@@ -50,28 +41,39 @@ fn main() -> Result<()> {
 
     // Validate that the source directory exists and is a directory.
     if !cli.source_dir.is_dir() {
-        bail!(
+        anyhow::bail!(
             "Source directory not found or is not a directory: {}",
             cli.source_dir.display()
         );
     }
 
-    // Determine the crate's entry point (lib.rs or main.rs).
-    let entry_point = find_entry_point(&cli.source_dir)?;
     let mut parser = initialize_parser()?;
+    
+    // Find all .rs files in the source directory
+    let rust_files = find_rust_files(&cli.source_dir)?;
+    
+    if rust_files.is_empty() {
+        anyhow::bail!("No .rs files found in {}", cli.source_dir.display());
+    }
 
-    // Recursively process the crate starting from the entry point.
-    let output = process_module_from_path(&entry_point, &mut parser)
-        .context("Failed to process the crate")?;
+    // Process each .rs file independently
+    let mut output = String::new();
+    for file_path in rust_files {
+        let file_output = process_file(&file_path, &mut parser, &cli.source_dir)?;
+        if !file_output.is_empty() {
+            output.push_str(&file_output);
+            output.push_str("\n\n");
+        }
+    }
 
     // Write the result to the specified output file or to standard output.
     if let Some(output_path) = cli.output_file {
-        fs::write(&output_path, output)
+        fs::write(&output_path, output.trim_end())
             .with_context(|| format!("Failed to write to output file: {}", output_path.display()))?;
         println!("Successfully generated header file at: {}", output_path.display());
     } else {
         let mut handle = stdout().lock();
-        handle.write_all(output.as_bytes())
+        handle.write_all(output.trim_end().as_bytes())
             .context("Failed to write to stdout")?;
     }
 
@@ -88,26 +90,45 @@ fn initialize_parser() -> Result<Parser> {
     Ok(parser)
 }
 
-/// Finds the entry point of the crate within the source directory.
-/// A crate's entry point is either `lib.rs` (for libraries) or `main.rs` (for binaries).
-fn find_entry_point(source_dir: &Path) -> Result<PathBuf> {
-    let lib_rs = source_dir.join("lib.rs");
-    if lib_rs.exists() {
-        return Ok(lib_rs);
-    }
-    let main_rs = source_dir.join("main.rs");
-    if main_rs.exists() {
-        return Ok(main_rs);
-    }
-    bail!(
-        "Could not find crate entry point (lib.rs or main.rs) in {}",
-        source_dir.display()
-    );
+/// Recursively finds all .rs files in the given directory.
+fn find_rust_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut rust_files = Vec::new();
+    find_rust_files_recursive(dir, &mut rust_files)?;
+    rust_files.sort(); // Consistent ordering
+    Ok(rust_files)
 }
 
-/// Recursively processes a Rust module from a given file path.
-/// This is the main recursive function of the tool.
-fn process_module_from_path(file_path: &Path, parser: &mut Parser) -> Result<String> {
+/// Helper function to recursively traverse directories and collect .rs files.
+fn find_rust_files_recursive(dir: &Path, rust_files: &mut Vec<PathBuf>) -> Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    
+    let entries = fs::read_dir(dir)
+        .with_context(|| format!("Failed to read directory: {}", dir.display()))?;
+    
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        
+        if path.is_dir() {
+            // Skip target and hidden directories
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if name.starts_with('.') || name == "target" {
+                    continue;
+                }
+            }
+            find_rust_files_recursive(&path, rust_files)?;
+        } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+            rust_files.push(path);
+        }
+    }
+    
+    Ok(())
+}
+
+/// Processes a single Rust file, generating a header with public API summary.
+fn process_file(file_path: &Path, parser: &mut Parser, base_dir: &Path) -> Result<String> {
     let source_code = fs::read_to_string(file_path)
         .with_context(|| format!("Failed to read source file: {}", file_path.display()))?;
 
@@ -115,30 +136,26 @@ fn process_module_from_path(file_path: &Path, parser: &mut Parser) -> Result<Str
         .parse(&source_code, None)
         .ok_or_else(|| anyhow::anyhow!("Tree-sitter failed to parse the file."))?;
 
-    let parent_dir = file_path.parent().unwrap_or_else(|| Path::new("."));
+    // Create relative path for the header
+    let relative_path = file_path.strip_prefix(base_dir)
+        .unwrap_or(file_path)
+        .display();
 
-    process_node(
-        tree.root_node(),
-        &source_code,
-        parent_dir,
-        parser,
-        0,
-    )
+    let content = process_node_simplified(tree.root_node(), &source_code)?;
+    
+    if content.trim().is_empty() {
+        return Ok(String::new());
+    }
+
+    Ok(format!("// === {} ===\n{}", relative_path, content))
 }
 
-/// Processes a single node in the syntax tree and generates the API summary string.
-fn process_node(
-    node: Node,
-    source: &str,
-    current_dir: &Path,
-    parser: &mut Parser,
-    indent: usize,
-) -> Result<String> {
+/// Simplified processing function for file-scoped analysis.
+fn process_node_simplified(node: Node, source: &str) -> Result<String> {
     let mut output = String::new();
     let source_bytes = source.as_bytes();
 
     for child in node.children(&mut node.walk()) {
-        let indentation = " ".repeat(indent);
         // Check if an item is public. Crate-level comments/attributes are always included.
         let is_public = is_node_public(child, source);
         let is_crate_level_meta = matches!(child.kind(), "line_comment" | "doc_comment" | "attribute_item")
@@ -149,44 +166,37 @@ fn process_node(
         if is_public || is_crate_level_meta {
             match child.kind() {
                 "function_item" => {
-                    output.push_str(&indentation);
                     output.push_str(&process_function(child, source));
                     output.push_str("\n\n");
                 }
                 "struct_item" | "union_item" => {
-                    output.push_str(&indentation);
-                    output.push_str(&process_struct_or_union(child, source, indent));
+                    output.push_str(&process_struct_or_union(child, source, 0));
                     output.push_str("\n\n");
                 }
                 "enum_item" => {
-                    output.push_str(&indentation);
-                    output.push_str(&process_enum(child, source, indent));
+                    output.push_str(&process_enum(child, source, 0));
                     output.push_str("\n\n");
                 }
                 "trait_item" | "const_item" | "static_item" | "type_item" | "macro_definition" => {
-                    output.push_str(&indentation);
                     output.push_str(child.utf8_text(source_bytes)?);
                     output.push_str("\n\n");
                 }
-                "use_declaration" => { // Already filtered for `pub use` by is_public check
-                    output.push_str(&indentation);
+                "use_declaration" => {
                     output.push_str(child.utf8_text(source_bytes)?);
                     output.push_str("\n");
                 }
                 "mod_item" => {
-                    output.push_str(&indentation);
-                    output.push_str(&process_mod(child, source, current_dir, parser, indent)?);
+                    // For file-scoped processing, just output the mod declaration
+                    output.push_str(child.utf8_text(source_bytes)?);
                     output.push_str("\n\n");
                 }
-                "impl_item" => { // Impl blocks need special handling as they are not `pub` themselves
-                    let processed_impl = process_impl(child, source, indent);
+                "impl_item" => {
+                    let processed_impl = process_impl(child, source, 0);
                     if !processed_impl.is_empty() {
-                         output.push_str(&indentation);
                          output.push_str(&processed_impl);
                          output.push_str("\n\n");
                     }
                 }
-                // Also process top-level doc comments and attributes that are not attached to an item
                 "doc_comment" | "line_comment" | "attribute_item" if is_crate_level_meta => {
                     output.push_str(child.utf8_text(source_bytes)?);
                     output.push_str("\n");
@@ -195,9 +205,8 @@ fn process_node(
             }
         } else if child.kind() == "impl_item" {
             // Re-check for impl items that aren't marked `pub` but contain `pub` methods.
-            let processed_impl = process_impl(child, source, indent);
+            let processed_impl = process_impl(child, source, 0);
             if !processed_impl.is_empty() {
-                output.push_str(&indentation);
                 output.push_str(&processed_impl);
                 output.push_str("\n\n");
             }
@@ -288,57 +297,6 @@ fn process_impl(node: Node, source: &str, indent: usize) -> String {
     }
 }
 
-/// Processes a module item, handling both inline and file-based modules.
-fn process_mod(
-    node: Node,
-    source: &str,
-    current_dir: &Path,
-    parser: &mut Parser,
-    indent: usize,
-) -> Result<String> {
-    let source_bytes = source.as_bytes();
-    let name_node = node.child_by_field_name("name").unwrap();
-    let mod_name = name_node.utf8_text(source_bytes)?;
-
-    if let Some(body_node) = node.child_by_field_name("body") {
-        // Inline module: `mod foo { ... }`
-        let inner_content = process_node(body_node, source, current_dir, parser, indent + 4)?;
-        Ok(format!(
-            "pub mod {} {{\n{}\n{}}}",
-            mod_name,
-            inner_content,
-            " ".repeat(indent)
-        ))
-    } else {
-        // External module: `mod foo;`
-        let mut path_buf = current_dir.join(mod_name);
-        // Try `mod_name.rs` first, then `mod_name/mod.rs`.
-        path_buf.set_extension("rs");
-        if !path_buf.exists() {
-            path_buf.set_extension("");
-            path_buf.push("mod.rs");
-        }
-
-        if path_buf.exists() {
-            let inner_content = process_module_from_path(&path_buf, parser)?;
-            let indented_content = inner_content
-                .lines()
-                .map(|line| format!("{}{}", " ".repeat(indent + 4), line))
-                .collect::<Vec<_>>()
-                .join("\n");
-
-            Ok(format!(
-                "pub mod {} {{\n{}\n{}}}",
-                mod_name,
-                indented_content,
-                " ".repeat(indent)
-            ))
-        } else {
-            // If the file can't be found, just output the declaration as-is.
-            Ok(node.utf8_text(source_bytes)?.to_string())
-        }
-    }
-}
 
 /// Checks if a syntax tree node has a `pub` visibility modifier.
 fn is_node_public(node: Node, source: &str) -> bool {

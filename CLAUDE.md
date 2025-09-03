@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-`rustdef` is a CLI tool that generates header-like summaries of Rust crate's public APIs for LLMs. It uses tree-sitter to parse Rust source code and extracts only public items (functions, structs, enums, traits, etc.) while replacing function bodies with semicolons and omitting private fields. This creates a compact, token-efficient representation suitable for LLM context.
+`rustdef` is a CLI tool that generates file-scoped summaries of Rust source code for LLMs. It processes each `.rs` file independently, using tree-sitter to parse and extract only public items (functions, structs, enums, traits, etc.) while replacing function bodies with semicolons and omitting private fields. Each file's output is clearly labeled with a header, creating a compact, token-efficient representation suitable for LLM context.
 
 ## Build and Development Commands
 
@@ -35,20 +35,21 @@ cargo clean
 
 ### Key Functions
 
-- **`process_module_from_path()`**: Main recursive entry point that processes a Rust file
-- **`process_node()`**: Traverses syntax tree nodes and generates API summaries
-- **Item processors**: `process_function()`, `process_struct_or_union()`, `process_enum()`, `process_impl()`, `process_mod()`
+- **`find_rust_files()`**: Recursively discovers all `.rs` files in source directory
+- **`process_file()`**: Processes a single file and adds file header
+- **`process_node_simplified()`**: Traverses syntax tree nodes and generates API summaries
+- **Item processors**: `process_function()`, `process_struct_or_union()`, `process_enum()`, `process_impl()`
 - **`is_node_public()`**: Uses tree-sitter queries to detect `pub` visibility modifiers
-- **`find_entry_point()`**: Locates crate entry point (lib.rs or main.rs)
 
 ### Processing Logic
 
-1. Finds crate entry point (lib.rs or main.rs) in source directory
-2. Recursively processes modules starting from entry point
+1. Recursively scans source directory for all `.rs` files
+2. Processes each file independently with clear file headers (`// === filename ===`)
 3. For each file, parses with tree-sitter and traverses syntax tree
 4. Extracts public items only, replacing function bodies with semicolons
-5. Handles both inline modules (`mod foo { ... }`) and external modules (`mod foo;`)
+5. Handles mod declarations as simple text (no module resolution)
 6. Processes impl blocks to include only public methods
+7. Skips files with no public items
 
 ### Tree-sitter Integration
 
