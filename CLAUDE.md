@@ -15,11 +15,14 @@ cargo build
 # Check for compilation errors without building
 cargo check
 
-# Run the tool on a source directory (prints to stdout)
-cargo run -- ./src
+# Run the tool like cat - accepts multiple files/directories (prints to stdout)
+cargo run -- file1.rs file2.rs
+cargo run -- src/
+cargo run -- src/ tests/ examples/
 
 # Run with output file
-cargo run -- <source_directory> <output_file>
+cargo run -- file1.rs --output summary.rs
+cargo run -- src/ -o output.txt
 
 # Clean build artifacts
 cargo clean
@@ -43,13 +46,15 @@ cargo clean
 
 ### Processing Logic
 
-1. Recursively scans source directory for all `.rs` files
-2. Processes each file independently with clear file headers (`// === filename ===`)
-3. For each file, parses with tree-sitter and traverses syntax tree
-4. Extracts public items only, replacing function bodies with semicolons
-5. Handles mod declarations as simple text (no module resolution)
-6. Processes impl blocks to include only public methods
-7. Skips files with no public items
+1. Accepts multiple file and directory arguments (like `cat`)
+2. For files: validates `.rs` extension and processes directly
+3. For directories: recursively finds all `.rs` files
+4. Processes each file independently with clear file headers (`// === filename ===`)
+5. For each file, parses with tree-sitter and traverses syntax tree
+6. Extracts public items only, replacing function bodies with semicolons
+7. Handles mod declarations as simple text (no module resolution)
+8. Processes impl blocks to include only public methods
+9. Skips files with no public items
 
 ### Tree-sitter Integration
 

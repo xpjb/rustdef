@@ -8,6 +8,7 @@
 
 use anyhow::{Context, Result};
 use clap::Parser as ClapParser;
+use std::collections::HashSet;
 use std::fs;
 use std::io::{stdout, Write};
 use std::path::{Path, PathBuf};
@@ -27,39 +28,47 @@ extern "C" {
 #[derive(ClapParser, Debug)]
 #[command(author, version, about, long_about = None)]
 struct Cli {
-    /// The path to the source directory containing .rs files to process
-    #[arg(value_name = "SOURCE_DIR")]
-    source_dir: PathBuf,
+    /// Rust source files or directories to process
+    #[arg(value_name = "FILES", required = true)]
+    files: Vec<PathBuf>,
 
     /// Optional path to write the output file. Prints to stdout if omitted.
-    #[arg(value_name = "OUTPUT_FILE")]
-    output_file: Option<PathBuf>,
+    #[arg(short, long, value_name = "OUTPUT_FILE")]
+    output: Option<PathBuf>,
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    // Validate that the source directory exists and is a directory.
-    if !cli.source_dir.is_dir() {
-        anyhow::bail!(
-            "Source directory not found or is not a directory: {}",
-            cli.source_dir.display()
-        );
-    }
-
     let mut parser = initialize_parser()?;
     
-    // Find all .rs files in the source directory
-    let rust_files = find_rust_files(&cli.source_dir)?;
+    // Collect all .rs files from the provided paths
+    let mut rust_files = Vec::new();
+    for path in &cli.files {
+        if path.is_file() {
+            // Single file - check if it's a .rs file
+            if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                rust_files.push(path.clone());
+            } else {
+                anyhow::bail!("{} is not a Rust source file (.rs)", path.display());
+            }
+        } else if path.is_dir() {
+            // Directory - find all .rs files
+            let mut dir_files = find_rust_files(path)?;
+            rust_files.append(&mut dir_files);
+        } else {
+            anyhow::bail!("Path does not exist: {}", path.display());
+        }
+    }
     
     if rust_files.is_empty() {
-        anyhow::bail!("No .rs files found in {}", cli.source_dir.display());
+        anyhow::bail!("No .rs files found in the specified paths");
     }
 
     // Process each .rs file independently
     let mut output = String::new();
     for file_path in rust_files {
-        let file_output = process_file(&file_path, &mut parser, &cli.source_dir)?;
+        let file_output = process_file(&file_path, &mut parser)?;
         if !file_output.is_empty() {
             output.push_str(&file_output);
             output.push_str("\n\n");
@@ -67,8 +76,8 @@ fn main() -> Result<()> {
     }
 
     // Write the result to the specified output file or to standard output.
-    if let Some(output_path) = cli.output_file {
-        fs::write(&output_path, output.trim_end())
+    if let Some(output_path) = &cli.output {
+        fs::write(output_path, output.trim_end())
             .with_context(|| format!("Failed to write to output file: {}", output_path.display()))?;
         println!("Successfully generated header file at: {}", output_path.display());
     } else {
@@ -104,20 +113,33 @@ fn find_rust_files_recursive(dir: &Path, rust_files: &mut Vec<PathBuf>) -> Resul
         return Ok(());
     }
     
+    // Load .gitignore patterns if available
+    let gitignore_patterns = load_gitignore_patterns(dir);
+    
     let entries = fs::read_dir(dir)
         .with_context(|| format!("Failed to read directory: {}", dir.display()))?;
     
     for entry in entries {
         let entry = entry?;
         let path = entry.path();
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        
+        // Skip hidden files/directories
+        if file_name.starts_with('.') {
+            continue;
+        }
+        
+        // Skip common build/cache directories
+        if matches!(file_name, "target" | "node_modules" | "__pycache__" | "build" | "dist") {
+            continue;
+        }
+        
+        // Check against .gitignore patterns
+        if is_gitignored(&path, dir, &gitignore_patterns) {
+            continue;
+        }
         
         if path.is_dir() {
-            // Skip target and hidden directories
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if name.starts_with('.') || name == "target" {
-                    continue;
-                }
-            }
             find_rust_files_recursive(&path, rust_files)?;
         } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
             rust_files.push(path);
@@ -127,8 +149,76 @@ fn find_rust_files_recursive(dir: &Path, rust_files: &mut Vec<PathBuf>) -> Resul
     Ok(())
 }
 
+/// Load .gitignore patterns from the directory if it exists.
+fn load_gitignore_patterns(dir: &Path) -> HashSet<String> {
+    let mut patterns = HashSet::new();
+    let gitignore_path = dir.join(".gitignore");
+    
+    if let Ok(content) = fs::read_to_string(&gitignore_path) {
+        for line in content.lines() {
+            let line = line.trim();
+            // Skip comments and empty lines
+            if !line.is_empty() && !line.starts_with('#') {
+                patterns.insert(line.to_string());
+            }
+        }
+    }
+    
+    patterns
+}
+
+/// Check if a path should be ignored based on .gitignore patterns.
+fn is_gitignored(path: &Path, base_dir: &Path, patterns: &HashSet<String>) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    
+    // Get relative path from base directory
+    let relative_path = match path.strip_prefix(base_dir) {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
+    
+    let path_str = relative_path.to_string_lossy();
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    
+    // Simple pattern matching - check exact matches and basic glob patterns
+    for pattern in patterns {
+        if pattern == &path_str 
+            || pattern == file_name 
+            || (pattern.ends_with('/') && path_str.starts_with(pattern))
+            || (pattern.starts_with('/') && path_str == &pattern[1..])
+            || (pattern.contains('*') && simple_glob_match(pattern, &path_str))
+        {
+            return true;
+        }
+    }
+    
+    false
+}
+
+/// Simple glob matching for basic patterns like *.tmp, target/*, etc.
+fn simple_glob_match(pattern: &str, path: &str) -> bool {
+    if pattern.ends_with("/*") {
+        let prefix = &pattern[..pattern.len() - 2];
+        return path.starts_with(prefix) && path[prefix.len()..].contains('/');
+    }
+    
+    if pattern.starts_with("*.") {
+        let suffix = &pattern[1..];
+        return path.ends_with(suffix);
+    }
+    
+    if pattern.ends_with('*') {
+        let prefix = &pattern[..pattern.len() - 1];
+        return path.starts_with(prefix);
+    }
+    
+    false
+}
+
 /// Processes a single Rust file, generating a header with public API summary.
-fn process_file(file_path: &Path, parser: &mut Parser, base_dir: &Path) -> Result<String> {
+fn process_file(file_path: &Path, parser: &mut Parser) -> Result<String> {
     let source_code = fs::read_to_string(file_path)
         .with_context(|| format!("Failed to read source file: {}", file_path.display()))?;
 
@@ -136,10 +226,10 @@ fn process_file(file_path: &Path, parser: &mut Parser, base_dir: &Path) -> Resul
         .parse(&source_code, None)
         .ok_or_else(|| anyhow::anyhow!("Tree-sitter failed to parse the file."))?;
 
-    // Create relative path for the header
-    let relative_path = file_path.strip_prefix(base_dir)
-        .unwrap_or(file_path)
-        .display();
+    // Use the file path as-is for the header
+    let file_name = file_path.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("unknown");
 
     let content = process_node_simplified(tree.root_node(), &source_code)?;
     
@@ -147,12 +237,13 @@ fn process_file(file_path: &Path, parser: &mut Parser, base_dir: &Path) -> Resul
         return Ok(String::new());
     }
 
-    Ok(format!("// === {} ===\n{}", relative_path, content))
+    Ok(format!("// === {} ===\n{}", file_name, content))
 }
 
 /// Simplified processing function for file-scoped analysis.
 fn process_node_simplified(node: Node, source: &str) -> Result<String> {
-    let mut output = String::new();
+    let mut items = Vec::new();
+    let mut current_comment_group = Vec::new();
     let source_bytes = source.as_bytes();
 
     for child in node.children(&mut node.walk()) {
@@ -165,55 +256,73 @@ fn process_node_simplified(node: Node, source: &str) -> Result<String> {
 
         if is_public || is_crate_level_meta {
             match child.kind() {
-                "function_item" => {
-                    output.push_str(&process_function(child, source));
-                    output.push_str("\n\n");
-                }
-                "struct_item" | "union_item" => {
-                    output.push_str(&process_struct_or_union(child, source, 0));
-                    output.push_str("\n\n");
-                }
-                "enum_item" => {
-                    output.push_str(&process_enum(child, source, 0));
-                    output.push_str("\n\n");
-                }
-                "trait_item" | "const_item" | "static_item" | "type_item" | "macro_definition" => {
-                    output.push_str(child.utf8_text(source_bytes)?);
-                    output.push_str("\n\n");
-                }
-                "use_declaration" => {
-                    output.push_str(child.utf8_text(source_bytes)?);
-                    output.push_str("\n");
-                }
-                "mod_item" => {
-                    // For file-scoped processing, just output the mod declaration
-                    output.push_str(child.utf8_text(source_bytes)?);
-                    output.push_str("\n\n");
-                }
-                "impl_item" => {
-                    let processed_impl = process_impl(child, source, 0);
-                    if !processed_impl.is_empty() {
-                         output.push_str(&processed_impl);
-                         output.push_str("\n\n");
+                "doc_comment" | "line_comment" | "attribute_item" if is_crate_level_meta => {
+                    // Group consecutive crate-level comments together
+                    let comment_text = child.utf8_text(source_bytes)?.trim_end().to_string();
+                    // Skip empty crate comments (just "//!")
+                    if comment_text.trim() != "//!" {
+                        current_comment_group.push(comment_text);
                     }
                 }
-                "doc_comment" | "line_comment" | "attribute_item" if is_crate_level_meta => {
-                    output.push_str(child.utf8_text(source_bytes)?);
-                    output.push_str("\n");
+                _ => {
+                    // If we have accumulated comments, add them as a group
+                    if !current_comment_group.is_empty() {
+                        items.push(current_comment_group.join("\n"));
+                        current_comment_group.clear();
+                    }
+                    
+                    // Process the current item
+                    match child.kind() {
+                        "function_item" => {
+                            items.push(process_function(child, source));
+                        }
+                        "struct_item" | "union_item" => {
+                            items.push(process_struct_or_union(child, source, 0));
+                        }
+                        "enum_item" => {
+                            items.push(process_enum(child, source, 0));
+                        }
+                        "trait_item" | "const_item" | "static_item" | "type_item" | "macro_definition" => {
+                            items.push(child.utf8_text(source_bytes)?.to_string());
+                        }
+                        "use_declaration" => {
+                            items.push(child.utf8_text(source_bytes)?.to_string());
+                        }
+                        "mod_item" => {
+                            // For file-scoped processing, just output the mod declaration
+                            items.push(child.utf8_text(source_bytes)?.to_string());
+                        }
+                        "impl_item" => {
+                            let processed_impl = process_impl(child, source, 0);
+                            if !processed_impl.is_empty() {
+                                 items.push(processed_impl);
+                            }
+                        }
+                         _ => {}
+                    }
                 }
-                 _ => {}
             }
         } else if child.kind() == "impl_item" {
+            // Flush any accumulated comments first
+            if !current_comment_group.is_empty() {
+                items.push(current_comment_group.join("\n"));
+                current_comment_group.clear();
+            }
+            
             // Re-check for impl items that aren't marked `pub` but contain `pub` methods.
             let processed_impl = process_impl(child, source, 0);
             if !processed_impl.is_empty() {
-                output.push_str(&processed_impl);
-                output.push_str("\n\n");
+                items.push(processed_impl);
             }
         }
     }
 
-    Ok(output.trim_end().to_string())
+    // Don't forget any remaining comment group at the end
+    if !current_comment_group.is_empty() {
+        items.push(current_comment_group.join("\n"));
+    }
+
+    Ok(items.join("\n"))
 }
 
 /// Processes a function item, retaining its signature and replacing the body with a semicolon.
