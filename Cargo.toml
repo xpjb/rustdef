@@ -1,0 +1,21 @@
+[package]
+name = "rustdef"
+version = "0.1.0"
+edition = "2021"
+description = "A CLI tool to generate a header-like summary of a Rust crate's public API for LLMs."
+license = "MIT"
+
+[dependencies]
+# For robust command-line argument parsing.
+clap = { version = "4.5.4", features = ["derive"] }
+# The core parsing engine.
+tree-sitter = "0.25.8"
+tree-sitter-rust = "0.24.0"
+
+# For convenient and readable error handling.
+anyhow = "1.0.82"
+
+[build-dependencies]
+# Used in our build script to compile the C-based tree-sitter grammar.
+cc = "1.0.96"
+
